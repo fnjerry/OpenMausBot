@@ -7,7 +7,7 @@ import { DATA_DIR } from "./config.ts";
 import type { RuntimeEvent } from "./contracts.ts";
 import { AutomationFile } from "./automation-storage.ts"; import { beginSaves, endSaves, saveSoon } from "./save-batch.ts"; import { RunProgressSave } from "./routine-progress-save.ts";
 import { redactSecretsInText } from "./redact.ts";
-import { activeRunsOf, nextDueOf, schedulerDueOf, wakeHoldOf } from "./routine-due.ts";
+import { activeRunsOf, dueHoldOf, nextDueOf, schedulerDueOf } from "./routine-due.ts";
 import { startDueTimer, type DueTimer } from "./due-timer.ts";
 import type { GroupGoalRunStatus } from "../shared/group-goal-run.ts";
 import type { ModelSelection } from "../shared/wire.ts";
@@ -139,7 +139,7 @@ export interface RoutineRun extends RoutineLineCodes, RoutineOwnerMark, WakeRetr
   workedMs?: number;
   triggerSource?: RoutineRunTrigger;
   /** "app": a connected-app event started it; "wait": a wait's follow-up did (its triggerSource stays "webhook", an outside event). sameConversation: its trigger keeps one conversation (routine-same-conversation.ts). */
-  eventSource?: "app" | "wait"; /** Security invariant: harness-set only, on the follow-up of a wait a person's own turn set (waits.ts setBy): that run is theirs, not an outside event's. */ waitSetBy?: "owner" | "person"; /** Security invariant: harness-set only, on the follow-up of a wait set by a turn that could use the person's lent computer on their own server (waits.ts lends). */ waitLends?: true; sameConversation?: true; /** A person's own "Run now" test of its webhook started it: a usage cap treats it as a run started by hand. */ byPerson?: true;
+  eventSource?: "app" | "wait"; /** Security invariant: harness-set only, on the follow-up of a wait a person's own turn set (waits.ts setBy): that run is theirs, not an outside event's. */ waitSetBy?: "owner" | "person"; /** Security invariant: harness-set only, on the follow-up of a wait set by a turn that could use the person's lent computer on their own server (waits.ts lends). */ waitLends?: true; sameConversation?: true; /** A person's own "Run now" test of its webhook started it: a usage cap treats it as a run started by hand. */ byPerson?: true; /** Security invariant: harness-set only, when the webhook that started it carried instructions the person set up (webhooks.ts webhookRunNote), so the work it hands on is theirs too (outside-lineage.ts routineRunOrigin). */ ownInstructions?: true;
   webhookId?: string;
   deliveryId?: string;
   sourceThreadId?: string; computer?: RoutineComputer;
@@ -393,7 +393,7 @@ export class RoutineManager {
   takeTurnedBackOn(): Routine[] { return this.turnedBackOn.splice(0).map(cloneRoutine); }
   /** Each routine with the next run it will really make: one whose runs are spaced out is not due for the occurrences it skips. */
   private planned(routines: readonly Routine[], paused?: (botId: string) => unknown): Routine[] { return routines.map((routine) => codeFirst(routine) || runsOnce(routine.schedule) ? routine : earliestLanePlan(routine, this.runs, (runs) => afterRunSpacing(routine, runs, this.now(), nextOccurrence), routine.target !== "bot" ? undefined : paused)); }
-  wakeHold(horizonMs = WAKE_HORIZON_MS) { return wakeHoldOf(this.planned(this.routines), this.runs, this.now(), horizonMs); }
+  /** A run whose computer is still being woken is due, not waiting its turn. */ wakeHold(horizonMs = WAKE_HORIZON_MS): ReturnType<typeof dueHoldOf> { return this.runs.some((run) => run.status === "queued" && this.gate.waiting(run.id)) ? { hold: true, reason: "due" } : dueHoldOf(this.planned(this.routines), this.runs, this.now(), horizonMs); }
   /** A Cloud home's sleep check (server/routine-due.ts). */
   hasActiveRuns(): boolean { return activeRunsOf(this.runs, this.now()); }
   nextDueAt(): number | null { return nextDueOf(this.planned(this.routines.filter((routine) => routine.target !== "bot" || !lanesPaused(routine, this.options.pausedText)), this.options.pausedText), this.runs, this.now(), (routine) => this.options.checks?.sleepReads?.(routine) ?? "connected"); }
@@ -723,7 +723,7 @@ export class RoutineManager {
 
   enqueueWebhook(input: {
     webhookId: string; webhookName: string; prompt: string; botId: string; runOn: RoutineRunOn; deliveryId: string; receivedAt: number;
-    eventSource?: "app" | "wait"; waitSetBy?: "owner" | "person"; waitLends?: boolean; sameConversation?: boolean; byPerson?: boolean;
+    eventSource?: "app" | "wait"; waitSetBy?: "owner" | "person"; waitLends?: boolean; sameConversation?: boolean; byPerson?: boolean; ownInstructions?: boolean;
     /** Where the run reports, instead of the event's own results chat. */
     resultsThreadId?: string;
   }): { id: string } {
@@ -737,7 +737,7 @@ export class RoutineManager {
       id: randomUUID(), routineId: input.webhookId, routineName: input.webhookName, prompt: input.prompt, target: "bot",
       botId: input.botId, runOn: input.runOn, scheduledFor: input.receivedAt, status: "queued", manual: false,
       triggerSource: "webhook", webhookId: input.webhookId, deliveryId: input.deliveryId, attachments: [], createdAt: this.now(),
-      resultsThreadId: input.resultsThreadId ?? this.options.eventResultsThread?.(input), ...(input.eventSource ? { eventSource: input.eventSource } : {}), ...(input.eventSource === "wait" && input.waitSetBy ? { waitSetBy: input.waitSetBy } : {}), ...(input.eventSource === "wait" && input.waitLends ? { waitLends: true as const } : {}), ...(input.sameConversation ? { sameConversation: true } : {}), ...(input.byPerson ? { byPerson: true } : {}),
+      resultsThreadId: input.resultsThreadId ?? this.options.eventResultsThread?.(input), ...(input.eventSource ? { eventSource: input.eventSource } : {}), ...(input.eventSource === "wait" && input.waitSetBy ? { waitSetBy: input.waitSetBy } : {}), ...(input.eventSource === "wait" && input.waitLends ? { waitLends: true as const } : {}), ...(input.sameConversation ? { sameConversation: true } : {}), ...(input.byPerson ? { byPerson: true } : {}), ...(input.ownInstructions ? { ownInstructions: true as const } : {}),
     };
     this.commitEvent(run, input.deliveryId, () => { this.runs.push(run); });
     return cloneRun(run);
