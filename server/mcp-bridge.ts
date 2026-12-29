@@ -1,7 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 
-import { CONTROL_ACT_WITHIN_MS, CONTROL_WAIT_MS, CONTROL_HANDED_BACK, CONTROL_CALL_LATE, CONTROL_UNCONFIRMED, controlRefusal, createControlClient, type ControlState } from "./control-client.ts";
+import { CONTROL_ACT_WITHIN_MS, CONTROL_WAIT_MS, CONTROL_CALL_LATE, CONTROL_RESTARTING, CONTROL_TURN_ENDED, CONTROL_UNCONFIRMED, controlRefusal, createControlClient, type ControlState } from "./control-client.ts";
 import { augmentedPath, resolveCliSpawn } from "./env-path.ts";
 import { textOnlyErrorResultLine } from "./mcp-error-result.ts";
 import { createToolListNormalizer } from "./mcp-tool-schema.ts";
@@ -9,6 +9,7 @@ import { createJournalTap, postJournal } from "./saved-steps/journal-tap.ts";
 import { toolSchemaProfileFromEnv } from "./tool-schema-profile.ts";
 import { toolsForSessionShare } from "./tool-list-share.ts";
 import { createListFront, listWaitFromEnv, secretValues } from "./mcp-list-front.ts";
+import { createCallTurns, frameKey } from "./mcp-call-turns.ts";
 
 export const BRIDGE_INACTIVITY_MS = 45_000;
 const PROBE_TIMEOUT_MS = 10_000;
@@ -127,8 +128,11 @@ export interface BridgeOptions {
   /** Tools the bridge lists beside the child's, which `relay` answers. */
   ownTools?: readonly Record<string, unknown>[];
   /** The child can die and come back behind this bridge (the app restarts the driver), so the agent's connection stays up:
-   * calls that were waiting are answered with `stopped`, and the next call starts a new child. */
-  respawn?: { stopped: string };
+   * calls that were waiting are answered with `stopped` and never sent again, and the next call starts a new child. The
+   * gate is asked again once that child is up: a person may have taken the computer while it started. `eachTurn`: a child
+   * serves gated calls only in the turn it was started or first called in, as the gate's `turn` says, so a child that hangs
+   * never outlasts that turn. Without a `turn` in the answer every call gets a new child. */
+  respawn?: { stopped: string; eachTurn?: true };
   /** The file of the child's last answers, which the agent gets at once while the child starts (mcp-list-front.ts). */
   listCache?: string;
 }
@@ -158,17 +162,22 @@ export function createLineSplitter(onLine: (line: string) => void): {
   };
 }
 
+/** How long a call may still wait before it is too late to act, once the gate gave `state`; below zero it is too late. */
+export type MsLeft = (state: ControlState) => number;
+
 /** Serialized: the check is async, and answering frame N+1 before frame N would reorder the agent's protocol stream. */
 export function createGateInterceptor(options: {
-  check: (frame: unknown) => Promise<ControlState>;
-  forward: (line: string) => void | Promise<void>;
+  /** `arrivedAt`: when the agent sent the call, which may have waited behind others since. */
+  check: (frame: unknown, msLeft: MsLeft, arrivedAt: number) => Promise<ControlState>;
+  /** `checked`: a tools/call the check let through. */
+  forward: (line: string, checked?: boolean) => void | Promise<void>;
   refuse: (line: string) => void;
   actWithinMs?: number;
-}): (line: string) => Promise<void> {
+}): (line: string, arrivedAt?: number) => Promise<void> {
   const actWithinMs = options.actWithinMs ?? CONTROL_ACT_WITHIN_MS;
   let queue: Promise<void> = Promise.resolve();
-  return (line: string) => {
-    const arrivedAt = Date.now();
+  return (line, arrivedAt = Date.now()) => {
+    const queuedAt = Date.now();
     queue = queue.then(async () => {
       let frame: any = null;
       try {
@@ -180,12 +189,14 @@ export function createGateInterceptor(options: {
         return;
       }
       const checkingAt = Date.now();
-      const state = await options.check(frame).catch((): ControlState => ({ held: true, helpOpen: false, blockedReason: CONTROL_UNCONFIRMED }));
-      const now = Date.now();
-      const startupMs = Math.min(state.startupMs ?? 0, Math.max(0, now - checkingAt));
-      if (!state.held && now - arrivedAt <= CONTROL_WAIT_MS && now - arrivedAt - startupMs <= actWithinMs) {
+      const msLeft: MsLeft = ({ startupMs = 0 }) => {
+        const now = Date.now();
+        return queuedAt - now + Math.min(CONTROL_WAIT_MS, actWithinMs + Math.min(startupMs, Math.max(0, now - checkingAt)));
+      };
+      const state = await options.check(frame, msLeft, arrivedAt).catch((): ControlState => ({ held: true, helpOpen: false, blockedReason: CONTROL_UNCONFIRMED }));
+      if (!state.held && msLeft(state) >= 0) {
         // A relayed call is checked once, when it arrives; the next frame's check waits until it has acted.
-        await options.forward(line);
+        await options.forward(line, true);
         return;
       }
       options.refuse(
@@ -202,18 +213,18 @@ export function createGateInterceptor(options: {
 
 export interface McpBridgeInterceptorOptions {
   answer: (line: string) => void;
-  forward: (line: string) => void | Promise<void>;
-  gate?: { check: (frame: unknown) => Promise<ControlState> };
+  forward: (line: string, checked?: boolean) => void | Promise<void>;
+  gate?: { check: (frame: unknown, msLeft: MsLeft, arrivedAt: number) => Promise<ControlState> };
 }
 
 /** The bundled cua-driver (through at least v0.22.1) answers MCP `ping` with -32601, so ping is answered here. */
 export function createMcpBridgeInterceptor(
   options: McpBridgeInterceptorOptions,
-): (line: string) => void | Promise<void> {
+): (line: string, arrivedAt?: number) => void | Promise<void> {
   const afterPing = options.gate
     ? createGateInterceptor({ check: options.gate.check, forward: options.forward, refuse: options.answer })
     : (line: string) => options.forward(line);
-  return (line: string) => {
+  return (line, arrivedAt) => {
     let frame: any = null;
     try {
       frame = JSON.parse(line);
@@ -226,7 +237,10 @@ export function createMcpBridgeInterceptor(
       }
       return;
     }
-    return afterPing(line);
+    // Cua Driver before 0.79 ignores a cancel and queues the next call. 0.79.3 gives the cancelled call up; on macOS and
+    // Windows its action goes on all the same, and on Windows the next call then acts at the same time.
+    if (frame?.method === "notifications/cancelled") return;
+    return afterPing(line, arrivedAt);
   };
 }
 
@@ -333,7 +347,14 @@ export function createChildCalls(write: (line: string) => void, closedText = "Co
   };
 }
 
-/** How long a call waits, in steps, for a dead child to come back before the agent is told it stopped. */
+/** What `work` comes to, or null once `ms` are over; the work itself goes on. */
+function within<T>(work: Promise<T>, ms: number): Promise<T | null> {
+  let timer: ReturnType<typeof setTimeout>;
+  const late = new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), Math.max(0, ms)); });
+  return Promise.race([work, late]).finally(() => clearTimeout(timer));
+}
+
+/** The waits before each try to bring a dead child back; after the last one the agent is told it stopped. */
 const RESPAWN_WAITS_MS = [0, 500, 1_500, 3_000];
 const RESPAWN_INITIALIZE_MS = 5_000;
 
@@ -359,6 +380,7 @@ export function runMcpBridge(options: BridgeOptions): void {
   if (discovery && (!options.gate || options.liveness || options.respawn || options.relay)) {
     throw new Error("Deferred discovery requires a gated Local VM");
   }
+  const firstChildAt = Date.now();
   let child = discovery ? undefined : spawnChild();
 
   const client = options.gate
@@ -369,7 +391,7 @@ export function runMcpBridge(options: BridgeOptions): void {
     ? createJournalTap({ post: postJournal(options.journal.url, options.journal.token) })
     : null;
   const front = createListFront({ file: options.listCache, label: options.label, waitMs: listWaitFromEnv(), secrets: secretValues({ ...env, ...process.env }),
-    toClient: (line) => process.stdout.write(line + "\n"), toServer: (line) => fromClient(line) });
+    toClient: (line) => process.stdout.write(line + "\n"), toServer: (line, sentAt) => fromClient(line, sentAt) });
   const reply = createReplyQueue(tap, (written) => front.fromServer(written));
   const answer = (line: string) => reply(line, line);
   const logList = (line: string) => process.stderr.write(`${options.label}: ${line}\n`);
@@ -377,14 +399,20 @@ export function runMcpBridge(options: BridgeOptions): void {
   // Injected responses must never land inside one of the child's half-written frames.
   const rewrite = options.rewriteResponse ?? ((line: string) => line);
   const respond = (line: string) => reply(line, textOnlyErrorResultLine(rewrite(toolLists.rewriteResponse(line))));
-  const newChildCalls = () => createChildCalls((line) => child?.stdin.write(line + "\n"), respawn?.stopped);
+  const newTurns = () => createCallTurns((line) => child?.stdin.write(line + "\n"));
+  let turns = newTurns();
+  const newChildCalls = () => createChildCalls((line) => turns.send(line), respawn?.stopped);
   let children = newChildCalls();
 
   let childGone = Boolean(discovery);
   let stopping = false;
   let revival: Promise<boolean> | null = null;
+  let revivalFailed = false;
   let initializeParams: unknown;
-  const waitingOnChild = new Map<string, { id: unknown; method: unknown; meta: unknown }>();
+  let childTurn: number | undefined;
+  const childServes = (turn: number | undefined) => turn !== undefined && (childTurn === undefined ? firstChildAt >= turn : childTurn === turn);
+  const waitingOnChild = new Map<string, { id: unknown; method: unknown; meta: unknown; line: string }>();
+  const askedAgain = new Set<string>();
 
   const answerStopped = (id: unknown, method: unknown, meta: unknown, text: string) => {
     if (id === undefined || id === null) return;
@@ -401,16 +429,17 @@ export function runMcpBridge(options: BridgeOptions): void {
     }
     if (frame?.method === "initialize") initializeParams = frame.params;
     if (frame?.id !== undefined && frame.id !== null && frame.method) {
-      waitingOnChild.set(JSON.stringify(frame.id), { id: frame.id, method: frame.method, meta: frame.params?._meta });
+      waitingOnChild.set(JSON.stringify(frame.id), { id: frame.id, method: frame.method, meta: frame.params?._meta, line });
     }
     return frame;
   };
   const noteResponse = (line: string) => {
-    if (waitingOnChild.size === 0) return;
+    let key: string | undefined;
     try {
-      const id = JSON.parse(line)?.id;
-      if (id !== undefined) waitingOnChild.delete(JSON.stringify(id));
+      key = frameKey(JSON.parse(line));
     } catch {}
+    if (key !== undefined) waitingOnChild.delete(key);
+    turns.answered(key);
   };
 
   /** A new child, past its initialize handshake (the proxy refuses calls before it), or false when it did not come up. */
@@ -429,6 +458,7 @@ export function runMcpBridge(options: BridgeOptions): void {
     timer.unref?.();
     const adopt = () => {
       child = proc;
+      turns = newTurns();
       children = newChildCalls();
       childGone = false;
       watchChild(proc);
@@ -468,17 +498,23 @@ export function runMcpBridge(options: BridgeOptions): void {
   const reviveChild = async () => {
     for (const wait of RESPAWN_WAITS_MS) {
       await new Promise((settle) => setTimeout(settle, wait));
-      if (await startChild()) return true;
+      if (await startChild()) {
+        revivalFailed = false;
+        return true;
+      }
     }
+    revivalFailed = true;
+    process.stderr.write(`${options.label}: its helper did not come back\n`);
     return false;
   };
-  /** Waits for a dead child to come back. Frames are sent one at a time, so at most one revival runs. */
+  /** Waits for a dead child to come back, joining a revival that an earlier call stopped waiting for. */
   const childAlive = () => (childGone ? (revival ??= reviveChild().finally(() => { revival = null; })) : Promise.resolve(true));
 
   const ownNames = new Set((options.ownTools ?? []).map((tool) => tool.name));
-  const send = async (line: string) => {
-    const frame = line.includes('"tools/call"') ? relayableCall(line) : null;
-    if (respawn && !(frame && ownNames.has(frame.call.name)) && !(await childAlive())) {
+  const send = async (line: string, checked = false) => {
+    const frame = checked || line.includes('"tools/call"') ? relayableCall(line) : null;
+    // A checked call had its helper up, so a helper that died since is not waited for here.
+    if (respawn && !(frame && ownNames.has(frame.call.name)) && !(checked ? !childGone : await childAlive())) {
       const request = noteRequest(line);
       if (request) answerStopped(request.id, request.method, request.params?._meta, respawn.stopped);
       waitingOnChild.clear();
@@ -487,7 +523,7 @@ export function runMcpBridge(options: BridgeOptions): void {
     const relayed = frame && options.relay?.(frame.call, children.forCall(frame.meta));
     if (!frame || !relayed) {
       if (respawn) noteRequest(line);
-      child?.stdin.write(line + "\n");
+      turns.send(line);
       return;
     }
     // Fail-closed: a relayed answer is the bridge's, never the driver's, so it is not journalled. The gate check the call
@@ -497,24 +533,37 @@ export function runMcpBridge(options: BridgeOptions): void {
     respond(JSON.stringify({ jsonrpc: "2.0", id: frame.id, result }));
   };
   let sending: Promise<void> = Promise.resolve();
-  const forward = (line: string): void | Promise<void> => {
+  const forward = (line: string, checked?: boolean): void | Promise<void> => {
     if (!options.relay && !respawn) {
-      child?.stdin.write(line + "\n");
+      turns.send(line);
       return;
     }
-    sending = sending.then(() => send(line)).catch(() => {});
+    sending = sending.then(() => send(line, checked)).catch(() => {});
     return sending;
   };
-  const check = async (frame: unknown): Promise<ControlState> => {
+  const check = async (frame: unknown, msLeft: MsLeft, arrivedAt: number): Promise<ControlState> => {
     if (!client) return { held: true, helpOpen: false, blockedReason: CONTROL_UNCONFIRMED };
-    const state = await client.state(true, options.gate?.describe?.(frame));
-    if (!discovery || !childGone || state.held) return state;
-    if (initializeParams === undefined || state.takeSequence === undefined || !(await startChild())) {
+    const asked = childGone ? null : child;
+    const state = await client.state(true, { ...options.gate?.describe?.(frame), ...(childGone || respawn?.eachTurn ? { takes: "" } : {}), arrived: String(arrivedAt) });
+    if (state.held || ownNames.has((frame as { params?: { name?: string } }).params?.name ?? "")) return state;
+    if (respawn?.eachTurn) {
+      if (!childGone && !childServes(state.turn)) dropChild();
+      childTurn = state.turn;
+    }
+    if (!childGone && child === asked) return state;
+    if (state.takeSequence === undefined || (discovery && initializeParams === undefined)) {
       return { held: true, helpOpen: false, blockedReason: CONTROL_UNCONFIRMED };
     }
-    const current = await client.state(true);
+    const up = await (discovery ? startChild() : within(childAlive(), msLeft(state)));
+    if (!up) {
+      const mayStillCome = up === null && !revivalFailed;
+      return { held: true, helpOpen: false, blockedReason: mayStillCome ? CONTROL_RESTARTING : respawn?.stopped ?? CONTROL_UNCONFIRMED };
+    }
+    // The gate refuses when a person took this computer after that count, and says the count it went by.
+    const current = await client.state(true, { takes: String(state.takeSequence), arrived: String(arrivedAt) });
     if (current.held) return current;
-    if (current.takeSequence !== state.takeSequence) return { held: true, helpOpen: false, blockedReason: CONTROL_HANDED_BACK };
+    if (current.turn !== state.turn) return { held: true, helpOpen: false, blockedReason: CONTROL_TURN_ENDED };
+    if (current.takeSequence !== state.takeSequence) return { held: true, helpOpen: false, blockedReason: CONTROL_UNCONFIRMED };
     return state;
   };
   const intercept = createMcpBridgeInterceptor({
@@ -523,7 +572,7 @@ export function runMcpBridge(options: BridgeOptions): void {
     ...(client ? { gate: { check } } : {}),
   });
   let pendingInput = Promise.resolve();
-  function fromClient(line: string): void {
+  function fromClient(line: string, arrivedAt = Date.now()): void {
     toolLists.observeRequest(line);
     if (discovery && childGone) {
       let request;
@@ -539,8 +588,8 @@ export function runMcpBridge(options: BridgeOptions): void {
         return;
       }
     }
-    tap?.request(line);
-    const completion = intercept(line);
+    tap?.request(line, arrivedAt);
+    const completion = intercept(line, arrivedAt);
     if (completion) pendingInput = completion;
   }
   const inbound = createLineSplitter((line) => front.fromClient(line));
@@ -549,15 +598,19 @@ export function runMcpBridge(options: BridgeOptions): void {
   process.stdin.on("data", onStdin);
   process.stdin.on("end", () => {
     inbound.flush();
-    // A final tools/call may still await the gate: close the far end only after it is forwarded.
-    void pendingInput.finally(() => child?.stdin.end());
+    // A final tools/call may still await the gate: close the far end only after it is forwarded, and that of a child still starting once it is up.
+    // Behind a call that hangs the others would never go out, and the far end would never be closed.
+    void pendingInput.finally(() => revival).finally(() => within(turns.allSent(), CONTROL_ACT_WITHIN_MS)).finally(() => {
+      turns.close();
+      child?.stdin.end();
+    });
   });
 
   const wireChildOutput = (proc: ReturnType<typeof spawnChild>, take: (line: string) => boolean) => {
     const outbound = createLineSplitter((line) => {
-      if (take(line) || children.take(line)) return;
-      if (respawn) noteResponse(line);
-      respond(line);
+      if (take(line)) return;
+      noteResponse(line);
+      if (!children.take(line)) respond(line);
     });
     proc.stdout.on("data", (chunk) => outbound.push(chunk));
     proc.stdout.on("end", () => outbound.flush());
@@ -594,14 +647,33 @@ export function runMcpBridge(options: BridgeOptions): void {
   }
 
   const childLost = (proc: ReturnType<typeof spawnChild>) => {
-    if (!respawn || proc !== child) return;
+    if (!respawn || proc !== child || childGone) return;
     childGone = true;
+    turns.close();
     children.close();
-    for (const { id, method, meta } of waitingOnChild.values()) answerStopped(id, method, meta, respawn.stopped);
+    const waiting = [...waitingOnChild];
     waitingOnChild.clear();
+    for (const [key, { id, method, meta, line }] of waiting) {
+      // An agent that hears its `initialize` or a list fail goes without this server for as long as it runs. Neither acts, so each is asked once more.
+      if (method === "tools/call" || stopping || process.stdin.readableEnded || askedAgain.has(key)) {
+        answerStopped(id, method, meta, respawn.stopped);
+        continue;
+      }
+      askedAgain.add(key);
+      if (method === "initialize") initializeParams = undefined;
+      pendingInput = Promise.all([pendingInput, send(line)]).then(() => {});
+    }
     process.stderr.write(`${options.label}: its helper stopped; a new one starts on the next call\n`);
     if (stopping) detach();
   };
+  function dropChild() {
+    const proc = child;
+    if (!proc) return;
+    // What it still says answers calls that are answered as stopped here.
+    proc.stdout.destroy();
+    proc.kill("SIGKILL");
+    childLost(proc);
+  }
   function watchChild(proc: ReturnType<typeof spawnChild>) {
     proc.on("error", (error) => {
       process.stderr.write(`could not connect to ${options.label}: ${error.message}\n`);
@@ -611,6 +683,7 @@ export function runMcpBridge(options: BridgeOptions): void {
       }
       process.exitCode = 1;
       watchdog?.stop();
+      turns.close();
       children.close();
       detach();
     });
@@ -624,6 +697,7 @@ export function runMcpBridge(options: BridgeOptions): void {
       // process.exit() here would discard buffered stdout mid-frame: set exitCode and let stdio drain.
       process.exitCode = process.exitCode ?? code ?? 1;
       watchdog?.stop();
+      turns.close();
       children.close();
       detach();
     });

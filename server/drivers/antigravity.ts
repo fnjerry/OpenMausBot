@@ -53,6 +53,7 @@ import {
   verifyAntigravityBrowserHelper,
 } from "./antigravity-acp.ts";
 import { antigravityHarnessFailure, antigravityLimitFacts, watchAntigravityPromptOutcome } from "./antigravity-turn-outcome.ts";
+import { antigravityTurnObserver } from "./antigravity-subagents.ts";
 import { splitAntigravityThinking } from "./antigravity-models.ts";
 import { AntigravityAuthController } from "./antigravity-auth.ts";
 import { AntigravityCliLogin, type LoginProcesses } from "./antigravity-native-login.ts";
@@ -270,6 +271,7 @@ const support: AcpSupport & Required<Pick<AcpSupport, "configureSession">> = {
   sanitizeToolPayload: true,
   updateFilter: antigravityUpdateFilter,
   trackFilteredTools: true,
+  turnObserver: antigravityTurnObserver,
   steer: ANTIGRAVITY_STEER,
   // Antigravity holds a turn open while a schedule timer or a background command of its own still runs; that open
   // connection is not always a model request.
@@ -346,8 +348,9 @@ const support: AcpSupport & Required<Pick<AcpSupport, "configureSession">> = {
   sessionSystemPrompt: (initialized, instanceId) => launched.get(instanceId)?.nativeCli === true && antigravityTakesSystemPrompt(initialized),
   // One model family's quota is not the account's: Gemini and the models that share another allowance keep running.
   limitFacts: (_text, model) => antigravityLimitFacts(model, [...support.models.options.map((option) => option.id), ...offeredModels]),
-  // In `default` the native CLI asks before every edit; Auto-accept edits answers in-workspace edits,
-  // and native Auto answers safe mounted built-in MCP calls while leaving host, device, connector and outbound calls interactive.
+  // In `default` the native CLI asks before every edit and every read outside its session folder. Reads of this turn's
+  // staged skills are answered at every level; Auto-accept edits answers in-workspace edits, and native Auto answers
+  // safe mounted built-in MCP calls while leaving host, device, connector and outbound calls interactive.
   allowsAlone: (instanceId, turn, toolCall, sessionConfig) => launched.get(instanceId)?.nativeCli === true
     && antigravityAllowsAlone(turn, toolCall, {
       nativeAutoActive: turn.threadId !== undefined
